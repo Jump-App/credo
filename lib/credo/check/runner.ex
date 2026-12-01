@@ -13,28 +13,35 @@ defmodule Credo.Check.Runner do
   @doc """
   Runs all checks on all source files (according to the config).
   """
-  def run(source_files, %Execution{} = exec) when is_list(source_files) do
+  def run(%Execution{} = exec) do
     {all_check_tuples, _, _} = Execution.checks(exec)
 
     check_tuples_by_starting_phase =
       all_check_tuples
       |> Enum.group_by(fn {check, _params} -> check.starting_phase() end)
       |> Enum.sort_by(fn {key, _check_tuples} -> key end)
-      |> Enum.map(fn {_key, check_tuples} -> check_tuples end)
 
-    Enum.each(check_tuples_by_starting_phase, fn check_tuples ->
-      check_tuples
-      |> Task.async_stream(&run_check(exec, &1),
-        timeout: :infinity,
-        ordered: false
-      )
-      |> Stream.run()
-    end)
+    Enum.each(check_tuples_by_starting_phase, &run_checks_in_starting_phase(exec, &1))
 
     :ok
   end
 
-  defp run_check(exec, {check, params}) do
+  defp run_checks_in_starting_phase(%Execution{} = exec, {_starting_phase, check_tuples}) do
+    buckets = Enum.group_by(check_tuples, fn {check, _params} -> check.managed_traversal() end)
+
+    checks_wo_managed_traversal = Map.get(buckets, false, [])
+
+    [
+      Task.async_stream(checks_wo_managed_traversal, &run_check(exec, &1), timeout: :infinity, ordered: false),
+      __MODULE__.ManagedTraversal.AST.to_stream(exec, Map.get(buckets, :ast)),
+      __MODULE__.ManagedTraversal.Tokens.to_stream(exec, Map.get(buckets, :tokens))
+    ]
+    |> Enum.reject(&is_nil/1)
+    |> Stream.concat()
+    |> Stream.run()
+  end
+
+  defp run_check(%Execution{} = exec, {check, params}) do
     Timing.span exec, "check", task: exec.private.current_task, check: check do
       do_run_check(exec, {check, params})
     end
@@ -78,12 +85,29 @@ defmodule Credo.Check.Runner do
           end
 
         true ->
-          exec
-          |> Execution.working_dir()
-          |> Credo.Sources.find_in_dir(files_included, files_excluded)
-          |> case do
+          # Only the source files which were already loaded for this execution can be relevant,
+          # so the check's `files` patterns are matched against those instead
+          # of walking the entire working dir on disk once per check.
+          expanded_known_files = Enum.map(known_files, &Path.expand/1)
+
+          # When the check only specifies exclusions, start from all known files. (We must not pass
+          # `known_files` themselves as patterns: they are relative to the cwd, not the working dir,
+          # e.g. when running `mix credo apps/my_app` from an umbrella root.)
+          included =
+            if files_included == known_files do
+              :all
+            else
+              files_included
+            end
+
+          case Credo.Sources.find_in_paths(
+                 expanded_known_files,
+                 Execution.working_dir(exec),
+                 included,
+                 files_excluded
+               ) do
             [] -> :skip_run
-            files -> files
+            files -> MapSet.new(files)
           end
       end
 
